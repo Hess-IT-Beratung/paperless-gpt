@@ -108,6 +108,9 @@ type Document struct {
 	// the document has none or the id no longer exists.
 	CorrespondentName string `json:"correspondent_name,omitempty"`
 	DocumentTypeName  string `json:"document_type_name,omitempty"`
+	// Tag ids that could not be resolved to a name, e.g. tags the API user may not see.
+	// Tags holds only the resolved names, so saving the document would drop these.
+	UnresolvedTagIDs []int `json:"unresolved_tag_ids,omitempty"`
 }
 
 // RelationID reads a related object's id from a Paperless document response, where

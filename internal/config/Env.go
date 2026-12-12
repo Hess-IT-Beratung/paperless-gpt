@@ -21,7 +21,11 @@ var (
 	// LlmMaxTokens caps the answer of Anthropic models, thinking included. Thinking models
 	// can spend more than langchaingo's default of 2048 on thinking alone and then return
 	// a cut-off answer. Only output actually generated is billed, so a high cap is cheap.
-	LlmMaxTokens           = intEnvVar("LLM_MAX_TOKENS", 16000)
+	LlmMaxTokens = intEnvVar("LLM_MAX_TOKENS", 16000)
+	// AutoTagConcurrency is how many auto-tag documents are sent to the LLM at the same
+	// time. Most of a document's time is spent waiting for the LLM, so a few in parallel
+	// multiply throughput; the provider's rate limit and Paperless's update load cap it.
+	AutoTagConcurrency     = positiveIntEnvVar("AUTO_TAG_CONCURRENCY", 1)
 	LogLevel               = strings.ToLower(os.Getenv("LOG_LEVEL"))
 	CorrespondentBlackList = splitEnvVar("CORRESPONDENT_BLACK_LIST")
 	TagBlackList           = splitEnvVar("TAG_BLACK_LIST")
@@ -42,6 +46,21 @@ var (
 
 func init() {
 	validateEnvVars()
+}
+
+// positiveIntEnvVar reads an env var as a number of at least 1. An unset variable gives
+// the fallback silently; an invalid or non-positive one gives it with a warning.
+func positiveIntEnvVar(name string, fallback int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		log.Warnf("%s=%q is not a positive number; using %d", name, v, fallback)
+		return fallback
+	}
+	return n
 }
 
 // intEnvVar reads an env var as int, returning the fallback when unset or invalid.

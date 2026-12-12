@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"paperless-gpt/internal/config"
 	"paperless-gpt/internal/logging"
 	"paperless-gpt/paperless/paperless_model"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +26,69 @@ type PaperlessClient struct {
 	BaseURL    string
 	APIToken   string
 	HTTPClient *http.Client
+
+	lists listCache
+	// warnedTags remembers queue tags already reported missing, so the warning is not
+	// repeated on every poll.
+	warnedTags sync.Map
+}
+
+// listCacheTTL is how long the tag, correspondent, document type and custom field lists
+// are reused. Every suggestion needs them several times, and the correspondent list is
+// the most expensive Paperless list call. A name created in Paperless by hand shows up
+// in suggestions only after this delay; names this client creates refresh the list at
+// once.
+const listCacheTTL = time.Minute
+
+// listCache keeps the name-to-id lists for listCacheTTL. It is safe for concurrent use
+// and hands out copies, so callers may modify what they get.
+type listCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedList
+	// generations counts forget calls per key. A fetch that was already running when
+	// forget was called may return a list from before the change; it is not stored.
+	generations map[string]int
+}
+
+type cachedList struct {
+	fetched time.Time
+	ids     map[string]int
+}
+
+// cached returns the list stored under key, fetching it when missing or older than
+// listCacheTTL.
+func (c *listCache) cached(ctx context.Context, key string, fetch func(context.Context) (map[string]int, error)) (map[string]int, error) {
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	generation := c.generations[key]
+	c.mu.Unlock()
+	if !ok || time.Since(entry.fetched) > listCacheTTL {
+		ids, err := fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		entry = cachedList{fetched: time.Now(), ids: ids}
+		c.mu.Lock()
+		if c.generations[key] == generation {
+			if c.entries == nil {
+				c.entries = make(map[string]cachedList)
+			}
+			c.entries[key] = entry
+		}
+		c.mu.Unlock()
+	}
+	return maps.Clone(entry.ids), nil
+}
+
+// forget drops the list stored under key, so the next read fetches it again.
+func (c *listCache) forget(key string) {
+	c.mu.Lock()
+	delete(c.entries, key)
+	if c.generations == nil {
+		c.generations = make(map[string]int)
+	}
+	c.generations[key]++
+	c.mu.Unlock()
 }
 
 // NewPaperlessClient creates a new instance of PaperlessClient with a default HTTP client
@@ -54,8 +120,12 @@ func (paperlessClient *PaperlessClient) Do(ctx context.Context, method, path str
 
 // GetAllTags retrieves all tags from the Paperless-NGX API
 func (paperlessClient *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, error) {
+	return paperlessClient.lists.cached(ctx, "tags", paperlessClient.fetchAllTags)
+}
+
+func (paperlessClient *PaperlessClient) fetchAllTags(ctx context.Context) (map[string]int, error) {
 	tagIDMapping := make(map[string]int)
-	path := "api/tags/"
+	path := "api/tags/?page_size=9999"
 
 	for path != "" {
 		resp, err := paperlessClient.Do(ctx, "GET", path, nil)
@@ -101,14 +171,110 @@ func (paperlessClient *PaperlessClient) GetAllTags(ctx context.Context) (map[str
 	return tagIDMapping, nil
 }
 
-// GetDocumentsByTags retrieves documents that match the specified tags
-func (paperlessClient *PaperlessClient) GetDocumentsByTags(ctx context.Context, tags []string, pageSize int) ([]paperless_model.Document, error) {
-	tagQueries := make([]string, len(tags))
-	for i, tag := range tags {
-		tagQueries[i] = fmt.Sprintf("tag:%s", tag)
+// tagNames resolves a document's tag ids to names. An id missing from the cached list
+// (a tag created within the last listCacheTTL) makes it fetch the list once more. Ids
+// still unknown after that are returned separately: the tag list only holds tags the
+// API user may see, and keeps one id per name. The caller must not save a document
+// with unresolved ids, because updates write back the full tag list and would drop them.
+func (paperlessClient *PaperlessClient) tagNames(ctx context.Context, ids []int) (names []string, unresolved []int, err error) {
+	names, unresolved, err = paperlessClient.tagNamesFromList(ctx, ids)
+	if err != nil || len(unresolved) == 0 {
+		return names, unresolved, err
 	}
-	searchQuery := strings.Join(tagQueries, " ")
-	path := fmt.Sprintf("api/documents/?query=%s&page_size=%d&ordering=added", urlEncode(searchQuery), pageSize)
+	paperlessClient.lists.forget("tags")
+	return paperlessClient.tagNamesFromList(ctx, ids)
+}
+
+func (paperlessClient *PaperlessClient) tagNamesFromList(ctx context.Context, ids []int) ([]string, []int, error) {
+	allTags, err := paperlessClient.GetAllTags(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[int]string, len(allTags))
+	for name, id := range allTags {
+		byID[id] = name
+	}
+	names := make([]string, 0, len(ids))
+	var unresolved []int
+	for _, id := range ids {
+		if name, ok := byID[id]; ok {
+			names = append(names, name)
+		} else {
+			unresolved = append(unresolved, id)
+		}
+	}
+	return names, unresolved, nil
+}
+
+type resolvedTags struct {
+	names      []string
+	unresolved []int
+}
+
+// resolveTags resolves several documents' tag ids (see tagNames), fetching the tag list
+// again at most once.
+func (paperlessClient *PaperlessClient) resolveTags(ctx context.Context, tagLists [][]int) ([]resolvedTags, error) {
+	resolve := func() ([]resolvedTags, bool, error) {
+		out := make([]resolvedTags, len(tagLists))
+		complete := true
+		for i, ids := range tagLists {
+			names, unresolved, err := paperlessClient.tagNamesFromList(ctx, ids)
+			if err != nil {
+				return nil, false, err
+			}
+			out[i] = resolvedTags{names, unresolved}
+			complete = complete && len(unresolved) == 0
+		}
+		return out, complete, nil
+	}
+	out, complete, err := resolve()
+	if err != nil || complete {
+		return out, err
+	}
+	paperlessClient.lists.forget("tags")
+	out, _, err = resolve()
+	return out, err
+}
+
+// firstWarningFor reports whether a missing queue tag has not been warned about yet.
+func (paperlessClient *PaperlessClient) firstWarningFor(tag string) bool {
+	_, warned := paperlessClient.warnedTags.LoadOrStore(tag, true)
+	return !warned
+}
+
+// GetDocumentsByTags retrieves documents that carry all of tags and none of
+// excludeTags, oldest first. Names in excludeTags that don't exist are ignored.
+func (paperlessClient *PaperlessClient) GetDocumentsByTags(ctx context.Context, tags []string, excludeTags []string, pageSize int) ([]paperless_model.Document, error) {
+	// Filtered by tag id in the database, not through the full-text search: the search
+	// index lags behind tag changes and is rebuilt on Paperless upgrades, and while it
+	// misses documents the queue looks empty and tagged documents are never processed.
+	allTags, err := paperlessClient.GetAllTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tagIDs := make([]string, len(tags))
+	for i, tag := range tags {
+		id, ok := allTags[tag]
+		if !ok {
+			// No document can carry it. Tag names are matched exactly, so this is also
+			// what a misspelt or differently capitalised tag setting looks like.
+			if paperlessClient.firstWarningFor(tag) {
+				log.Warnf("Tag %q does not exist in Paperless; no documents to process for it", tag)
+			}
+			return nil, nil
+		}
+		tagIDs[i] = strconv.Itoa(id)
+	}
+	path := fmt.Sprintf("api/documents/?tags__id__all=%s&page_size=%d&ordering=added", strings.Join(tagIDs, ","), pageSize)
+	var excludeIDs []string
+	for _, tag := range excludeTags {
+		if id, ok := allTags[tag]; ok {
+			excludeIDs = append(excludeIDs, strconv.Itoa(id))
+		}
+	}
+	if len(excludeIDs) > 0 {
+		path += "&tags__id__none=" + strings.Join(excludeIDs, ",")
+	}
 
 	resp, err := paperlessClient.Do(ctx, "GET", path, nil)
 	if err != nil {
@@ -127,22 +293,20 @@ func (paperlessClient *PaperlessClient) GetDocumentsByTags(ctx context.Context, 
 		return nil, err
 	}
 
-	allTags, err := paperlessClient.GetAllTags(ctx)
+	// Resolve all documents' tags against one list. If any id is unknown, fetch the list
+	// once more for all of them, rather than once per document.
+	tagLists := make([][]int, len(documentsResponse.Results))
+	for i, result := range documentsResponse.Results {
+		tagLists[i] = result.Tags
+	}
+	resolved, err := paperlessClient.resolveTags(ctx, tagLists)
 	if err != nil {
 		return nil, err
 	}
 
 	documents := make([]paperless_model.Document, 0, len(documentsResponse.Results))
-	for _, result := range documentsResponse.Results {
-		tagNames := make([]string, len(result.Tags))
-		for i, resultTagID := range result.Tags {
-			for tagName, tagID := range allTags {
-				if resultTagID == tagID {
-					tagNames[i] = tagName
-					break
-				}
-			}
-		}
+	for i, result := range documentsResponse.Results {
+		tagNames, unresolvedTags := resolved[i].names, resolved[i].unresolved
 
 		customFields := make([]paperless_model.CustomField, len(result.CustomFields))
 		for i, customField := range result.CustomFields {
@@ -161,6 +325,7 @@ func (paperlessClient *PaperlessClient) GetDocumentsByTags(ctx context.Context, 
 			CustomFields:     customFields,
 			CorrespondentID:  paperless_model.RelationID(result.Correspondent),
 			DocumentTypeID:   paperless_model.RelationID(result.DocumentType),
+			UnresolvedTagIDs: unresolvedTags,
 		})
 	}
 
@@ -203,19 +368,9 @@ func (paperlessClient *PaperlessClient) GetDocument(ctx context.Context, documen
 		return paperless_model.Document{}, err
 	}
 
-	allTags, err := paperlessClient.GetAllTags(ctx)
+	tagNames, unresolvedTags, err := paperlessClient.tagNames(ctx, documentResponse.Tags)
 	if err != nil {
 		return paperless_model.Document{}, err
-	}
-
-	tagNames := make([]string, len(documentResponse.Tags))
-	for i, resultTagID := range documentResponse.Tags {
-		for tagName, tagID := range allTags {
-			if resultTagID == tagID {
-				tagNames[i] = tagName
-				break
-			}
-		}
 	}
 
 	customFields := make([]paperless_model.CustomField, len(documentResponse.CustomFields))
@@ -235,6 +390,7 @@ func (paperlessClient *PaperlessClient) GetDocument(ctx context.Context, documen
 		CustomFields:     customFields,
 		CorrespondentID:  paperless_model.RelationID(documentResponse.Correspondent),
 		DocumentTypeID:   paperless_model.RelationID(documentResponse.DocumentType),
+		UnresolvedTagIDs: unresolvedTags,
 	}, nil
 }
 
@@ -379,6 +535,14 @@ func getSuggestedDocumentType(ctx context.Context, suggestedDocumentType string,
 	newDocumentType := instantiateDocumentType(suggestedDocumentType)
 	newDocumentTypeID, err := paperlessClient.CreateDocumentType(ctx, newDocumentType)
 	if err != nil {
+		// The cached list may predate a document type created elsewhere with this name,
+		// which makes the create fail on the unique name; the current list has it.
+		paperlessClient.lists.forget("document_types")
+		if current, listErr := paperlessClient.GetAllDocumentTypes(ctx); listErr == nil {
+			if id, exists := current[suggestedDocumentType]; exists {
+				return &id, nil
+			}
+		}
 		return nil, fmt.Errorf("error creating document type with name %s: %v", suggestedDocumentType, err)
 	}
 
@@ -428,6 +592,7 @@ func (paperlessClient *PaperlessClient) CreateDocumentType(ctx context.Context, 
 		return 0, err
 	}
 
+	paperlessClient.lists.forget("document_types")
 	return createdDocumentType.ID, nil
 }
 
@@ -451,6 +616,14 @@ func getSuggestedCorrespondent(ctx context.Context, suggestedCorrespondent strin
 	newCorrespondent := instantiateCorrespondent(suggestedCorrespondent)
 	newCorrespondentID, err := paperlessClient.CreateCorrespondent(ctx, newCorrespondent)
 	if err != nil {
+		// The cached list may predate a correspondent created elsewhere with this name,
+		// which makes the create fail on the unique name; the current list has it.
+		paperlessClient.lists.forget("correspondents")
+		if current, listErr := paperlessClient.GetAllCorrespondents(ctx); listErr == nil {
+			if id, exists := current[suggestedCorrespondent]; exists {
+				return &id, nil
+			}
+		}
 		return nil, fmt.Errorf("error creating correspondent with name %s: %v", suggestedCorrespondent, err)
 	}
 
@@ -495,11 +668,6 @@ func (paperlessClient *PaperlessClient) updateDocument(ctx context.Context, upda
 	return nil
 }
 
-// urlEncode encodes a string for safe URL usage
-func urlEncode(s string) string {
-	return strings.ReplaceAll(s, " ", "+")
-}
-
 // instantiateCorrespondent creates a new Correspondent object with default values
 func instantiateCorrespondent(name string) paperless_model.Correspondent {
 	return paperless_model.Correspondent{
@@ -542,6 +710,7 @@ func (paperlessClient *PaperlessClient) CreateCorrespondent(ctx context.Context,
 		return 0, err
 	}
 
+	paperlessClient.lists.forget("correspondents")
 	return createdCorrespondent.ID, nil
 }
 
@@ -555,6 +724,10 @@ type CorrespondentResponse struct {
 
 // GetAllDocumentTypes retrieves all document types from the Paperless-NGX API
 func (paperlessClient *PaperlessClient) GetAllDocumentTypes(ctx context.Context) (map[string]int, error) {
+	return paperlessClient.lists.cached(ctx, "document_types", paperlessClient.fetchAllDocumentTypes)
+}
+
+func (paperlessClient *PaperlessClient) fetchAllDocumentTypes(ctx context.Context) (map[string]int, error) {
 	documentTypeIDMapping := make(map[string]int)
 	path := "api/document_types/?page_size=9999"
 
@@ -590,6 +763,10 @@ func (paperlessClient *PaperlessClient) GetAllDocumentTypes(ctx context.Context)
 
 // GetAllCorrespondents retrieves all correspondents from the Paperless-NGX API
 func (paperlessClient *PaperlessClient) GetAllCorrespondents(ctx context.Context) (map[string]int, error) {
+	return paperlessClient.lists.cached(ctx, "correspondents", paperlessClient.fetchAllCorrespondents)
+}
+
+func (paperlessClient *PaperlessClient) fetchAllCorrespondents(ctx context.Context) (map[string]int, error) {
 	correspondentIDMapping := make(map[string]int)
 	path := "api/correspondents/?page_size=9999"
 
@@ -629,6 +806,10 @@ func RemoveTagFromList(tags []string, tagToRemove string) []string {
 }
 
 func (paperlessClient *PaperlessClient) GetAllCustomFields(ctx context.Context) (map[string]int, error) {
+	return paperlessClient.lists.cached(ctx, "custom_fields", paperlessClient.fetchAllCustomFields)
+}
+
+func (paperlessClient *PaperlessClient) fetchAllCustomFields(ctx context.Context) (map[string]int, error) {
 	customFieldIDMapping := make(map[string]int)
 	path := "api/custom_fields/?page_size=100000"
 
