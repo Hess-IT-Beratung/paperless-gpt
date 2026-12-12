@@ -45,25 +45,46 @@ func jsonPromptData(language, content string, availableTags, availableCorrespond
 	}
 }
 
-// nameByID returns the name that maps to id, or "" when id is 0 or unknown.
-func nameByID(names map[string]int, id int) string {
-	if id == 0 {
-		return ""
+// resolveCurrentNames sets doc's CorrespondentName and DocumentTypeName from its ids.
+func (app *App) resolveCurrentNames(ctx context.Context, doc *paperless_model.Document) error {
+	var err error
+	doc.CorrespondentName, err = app.PaperlessClient.CorrespondentName(ctx, doc.CorrespondentID)
+	if err != nil {
+		return fmt.Errorf("failed to look up the current correspondent: %v", err)
 	}
-	for name, nameID := range names {
-		if nameID == id {
-			return name
-		}
+	doc.DocumentTypeName, err = app.PaperlessClient.DocumentTypeName(ctx, doc.DocumentTypeID)
+	if err != nil {
+		return fmt.Errorf("failed to look up the current document type: %v", err)
 	}
-	return ""
+	// Without a name the prompt has no current value to keep, so the model may replace it.
+	if doc.CorrespondentID != 0 && doc.CorrespondentName == "" {
+		log.Warnf("Document %d: correspondent %d not found; the model is not told to keep it", doc.ID, doc.CorrespondentID)
+	}
+	if doc.DocumentTypeID != 0 && doc.DocumentTypeName == "" {
+		log.Warnf("Document %d: document type %d not found; the model is not told to keep it", doc.ID, doc.DocumentTypeID)
+	}
+	return nil
 }
 
 // getSuggestedJson generates a suggested json for a document using the LlmClient
+// emptyContentMarker prefixes the title of a document that has no text.
+const emptyContentMarker = "ERROR: "
+
 func (app *App) getSuggestedJson(ctx context.Context, content string, availableTags []string, availableCorrespondents []string, correspondentBlackList []string, tagBlackList []string, availableDocumentTypeNames []string, originalDocument paperless_model.Document) (*paperless_model.DocumentSuggestion, error) {
 	if strings.TrimSpace(content) == "" {
 		log.Warnf("Empty content for document %d", originalDocument.ID)
-		jsonStr := fmt.Sprintf(`{"title": "ERROR: %s"}`, originalDocument.Title)
-		return unmarshalSuggestion(jsonStr, originalDocument)
+		// The marker shows that the document has no text to work with. It is added only
+		// once, so that processing such a document again leaves its title unchanged.
+		title := originalDocument.Title
+		if !strings.HasPrefix(title, emptyContentMarker) {
+			title = emptyContentMarker + title
+		}
+		return &paperless_model.DocumentSuggestion{
+			DocumentID:       originalDocument.ID,
+			OriginalDocument: originalDocument,
+			Title:            &title,
+			Tags:             &[]string{},
+		}, nil
 	}
 
 	likelyLanguage := config.GetLikelyLanguage()
@@ -212,6 +233,12 @@ func (app *App) getOcrDocumentSuggestion(ctx context.Context, doc paperless_mode
 
 // generateAutoDocumentSuggestion generates suggestions (title, tags, and correspondent) for a single document.
 func (app *App) generateAutoDocumentSuggestion(ctx context.Context, doc paperless_model.Document) (*paperless_model.DocumentSuggestion, error) {
+	// Before the lists below: a lookup that has to fetch a list again refreshes the
+	// cached copy, so a value created moments ago also appears among the available ones.
+	if err := app.resolveCurrentNames(ctx, &doc); err != nil {
+		return nil, err
+	}
+
 	// Fetch all available tags from paperless-ngx
 	availableTagsMap, err := app.PaperlessClient.GetAllTags(ctx)
 	if err != nil {
@@ -242,9 +269,6 @@ func (app *App) generateAutoDocumentSuggestion(ctx context.Context, doc paperles
 	for documentTypeName := range availableDocumentTypesMap {
 		availableDocumentTypeNames = append(availableDocumentTypeNames, documentTypeName)
 	}
-
-	doc.CorrespondentName = nameByID(availableCorrespondentsMap, doc.CorrespondentID)
-	doc.DocumentTypeName = nameByID(availableDocumentTypesMap, doc.DocumentTypeID)
 
 	// Prepare for generating suggestions
 	documentID := doc.ID

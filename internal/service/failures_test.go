@@ -85,7 +85,7 @@ func newFakePaperless(t *testing.T, queue ...int) *fakePaperless {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/tags/", list(map[string]any{"id": 2, "name": "paperless-gpt-auto"}, map[string]any{"id": 3, "name": "paperless-gpt-ocr"}, map[string]any{"id": 5, "name": "Michael"}))
+	mux.HandleFunc("/api/tags/", list(map[string]any{"id": 2, "name": "paperless-gpt-auto"}, map[string]any{"id": 3, "name": "paperless-gpt-ocr"}, map[string]any{"id": 5, "name": "Person A"}))
 	mux.HandleFunc("/api/correspondents/", list())
 	mux.HandleFunc("/api/document_types/", list())
 	mux.HandleFunc("/api/custom_fields/", list(map[string]any{"id": 1, "name": "auto_tagged"}, map[string]any{"id": 4, "name": "auto_tagged_llm"}))
@@ -129,7 +129,7 @@ func TestWebhookContextOutlivesTheDocument(t *testing.T) {
 	notifier := &recordingNotifier{}
 	app := &App{PaperlessClient: paperless_service.NewPaperlessClient(f.srv.URL, "token"), Notifier: notifier}
 
-	if err := app.processAutoTagDocument(context.Background(), paperless_model.Document{ID: 7}, tagsOnly("Michael"), "paperless-gpt-auto", "auto_tagged", "model"); err != nil {
+	if err := app.processAutoTagDocument(context.Background(), paperless_model.Document{ID: 7}, tagsOnly("Person A"), "paperless-gpt-auto", "auto_tagged", "model"); err != nil {
 		t.Fatal(err)
 	}
 	if notifier.ctx == nil || notifier.ctx.Err() != nil {
@@ -159,7 +159,7 @@ func TestRoundSkipsACoolingDocumentAndKeepsGoing(t *testing.T) {
 		if doc.ID == 1 {
 			return nil, errors.New("LLM answer did not parse")
 		}
-		return tagsOnly("Michael")(ctx, doc)
+		return tagsOnly("Person A")(ctx, doc)
 	}
 	clock := &fakeClock{t: time.Unix(0, 0)}
 	cool := cooldowns{now: clock.now}

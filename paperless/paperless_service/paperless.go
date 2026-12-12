@@ -206,6 +206,41 @@ func (paperlessClient *PaperlessClient) tagNamesFromList(ctx context.Context, id
 	return names, unresolved, nil
 }
 
+// CorrespondentName returns the name of the correspondent with this id; see nameByID.
+func (paperlessClient *PaperlessClient) CorrespondentName(ctx context.Context, id int) (string, error) {
+	return paperlessClient.nameByID(ctx, "correspondents", paperlessClient.GetAllCorrespondents, id)
+}
+
+// DocumentTypeName returns the name of the document type with this id; see nameByID.
+func (paperlessClient *PaperlessClient) DocumentTypeName(ctx context.Context, id int) (string, error) {
+	return paperlessClient.nameByID(ctx, "document_types", paperlessClient.GetAllDocumentTypes, id)
+}
+
+// nameByID looks id up in the cached list stored under key. An id missing from it (one
+// created within the last listCacheTTL) makes it fetch the list once more. It returns ""
+// for id 0 and for an id still unknown after that (deleted, or not visible to the API
+// user).
+func (paperlessClient *PaperlessClient) nameByID(ctx context.Context, key string, list func(context.Context) (map[string]int, error), id int) (string, error) {
+	if id == 0 {
+		return "", nil
+	}
+	for refetched := false; ; refetched = true {
+		names, err := list(ctx)
+		if err != nil {
+			return "", err
+		}
+		for name, nameID := range names {
+			if nameID == id {
+				return name, nil
+			}
+		}
+		if refetched {
+			return "", nil
+		}
+		paperlessClient.lists.forget(key)
+	}
+}
+
 type resolvedTags struct {
 	names      []string
 	unresolved []int

@@ -19,7 +19,7 @@ type fakePaperless struct {
 func (f *fakePaperless) handler(t *testing.T) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/tags/", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 2, "name": "paperless-gpt-auto"}, {"id": 5, "name": "Michael"}}})
+		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 2, "name": "paperless-gpt-auto"}, {"id": 5, "name": "Person A"}}})
 	})
 	mux.HandleFunc("/api/documents/", func(w http.ResponseWriter, r *http.Request) {
 		f.documentQuery.Store(r.URL.Query())
@@ -32,7 +32,7 @@ func (f *fakePaperless) handler(t *testing.T) http.Handler {
 			return
 		}
 		f.correspondentFetches.Add(1)
-		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 19, "name": "Finanzagentur"}}})
+		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 19, "name": "Musterfirma"}}})
 	})
 	return mux
 }
@@ -206,7 +206,7 @@ func TestFailedCreateFindsANameCreatedElsewhere(t *testing.T) {
 			w.Write([]byte(`{"name":["already exists"]}`))
 			return
 		}
-		res := []map[string]any{{"id": 19, "name": "Finanzagentur"}}
+		res := []map[string]any{{"id": 19, "name": "Musterfirma"}}
 		if listFetches.Add(1) > 1 {
 			res = append(res, map[string]any{"id": 42, "name": "Neu"})
 		}
@@ -228,7 +228,7 @@ func TestExcludedTagsAreFilteredInTheQuery(t *testing.T) {
 	srv := httptest.NewServer(f.handler(t))
 	defer srv.Close()
 
-	_, err := NewPaperlessClient(srv.URL, "token").GetDocumentsByTags(context.Background(), []string{"paperless-gpt-auto"}, []string{"Michael", "no-such-tag"}, 2)
+	_, err := NewPaperlessClient(srv.URL, "token").GetDocumentsByTags(context.Background(), []string{"paperless-gpt-auto"}, []string{"Person A", "no-such-tag"}, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,5 +264,53 @@ func TestTagListIsFetchedAgainAtMostOncePerQueueFetch(t *testing.T) {
 		if len(d.UnresolvedTagIDs) != 1 {
 			t.Fatalf("document %d: UnresolvedTagIDs = %v", d.ID, d.UnresolvedTagIDs)
 		}
+	}
+}
+
+func TestCurrentNamesComeFromTheirOwnListAndRefetchOnce(t *testing.T) {
+	// The correspondent was created after the first list fetch; correspondents and
+	// document types share id 5, so a mixed-up list would give the wrong name.
+	var correspondentFetches, typeFetches atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/correspondents/", func(w http.ResponseWriter, r *http.Request) {
+		results := []map[string]any{{"id": 4, "name": "Musterfirma"}}
+		if correspondentFetches.Add(1) > 1 {
+			results = append(results, map[string]any{"id": 5, "name": "Neue Firma"})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"results": results})
+	})
+	mux.HandleFunc("/api/document_types/", func(w http.ResponseWriter, r *http.Request) {
+		typeFetches.Add(1)
+		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 5, "name": "Beispieltyp"}}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := NewPaperlessClient(srv.URL, "token")
+	ctx := context.Background()
+
+	if _, err := client.GetAllCorrespondents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if name, err := client.CorrespondentName(ctx, 5); err != nil || name != "Neue Firma" {
+		t.Fatalf("CorrespondentName(5) = %q, %v; want the correspondent created after the cached fetch", name, err)
+	}
+	if name, err := client.DocumentTypeName(ctx, 5); err != nil || name != "Beispieltyp" {
+		t.Fatalf("DocumentTypeName(5) = %q, %v", name, err)
+	}
+	if n := correspondentFetches.Load(); n != 2 {
+		t.Fatalf("%d correspondent fetches, want 2 (cached, then one refetch)", n)
+	}
+
+	if name, err := client.CorrespondentName(ctx, 99); err != nil || name != "" {
+		t.Fatalf("CorrespondentName(99) = %q, %v; want empty for an id that doesn't exist", name, err)
+	}
+	if n := correspondentFetches.Load(); n != 3 {
+		t.Fatalf("%d correspondent fetches, want exactly one more for the unknown id", n)
+	}
+	if name, err := client.CorrespondentName(ctx, 0); err != nil || name != "" || correspondentFetches.Load() != 3 {
+		t.Fatalf("CorrespondentName(0) = %q, %v; want empty without a fetch", name, err)
+	}
+	if n := typeFetches.Load(); n != 1 {
+		t.Fatalf("%d document type fetches, want 1", n)
 	}
 }
