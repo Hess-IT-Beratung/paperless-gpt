@@ -101,6 +101,22 @@ type Document struct {
 	Tags             []string      `json:"tags"`
 	OriginalFileName string        `json:"original_file_name"`
 	CustomFields     []CustomField `json:"custom_fields"`
+	// Ids as stored in Paperless; 0 when the document has none.
+	CorrespondentID int `json:"correspondent_id,omitempty"`
+	DocumentTypeID  int `json:"document_type_id,omitempty"`
+	// Names of those ids, resolved only where a suggestion is generated; empty when
+	// the document has none or the id no longer exists.
+	CorrespondentName string `json:"correspondent_name,omitempty"`
+	DocumentTypeName  string `json:"document_type_name,omitempty"`
+}
+
+// RelationID reads a related object's id from a Paperless document response, where
+// the field is a JSON number or null; null and anything unexpected become 0.
+func RelationID(v interface{}) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
 }
 
 type GetDocumentsApiResponse struct {

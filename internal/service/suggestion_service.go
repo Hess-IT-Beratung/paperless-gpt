@@ -17,19 +17,17 @@ import (
 	"github.com/tmc/langchaingo/llms"
 )
 
-// getSuggestedJson generates a suggested json for a document using the LlmClient
-func (app *App) getSuggestedJson(ctx context.Context, content string, availableTags []string, availableCorrespondents []string, correspondentBlackList []string, tagBlackList []string, availableDocumentTypeNames []string, originalDocument paperless_model.Document) (*paperless_model.DocumentSuggestion, error) {
-	if strings.TrimSpace(content) == "" {
-		log.Warnf("Empty content for document %d", originalDocument.ID)
-		jsonStr := fmt.Sprintf(`{"title": "ERROR: %s"}`, originalDocument.Title)
-		return unmarshalSuggestion(jsonStr, originalDocument)
-	}
-
-	likelyLanguage := config.GetLikelyLanguage()
-
-	var promptBuffer bytes.Buffer
-	err := config.JsonPrompt.Execute(&promptBuffer, map[string]interface{}{
-		"Language":                 likelyLanguage,
+// jsonPromptData is the data the JSON prompt template is rendered with.
+//
+// CurrentCorrespondent and CurrentDocumentType are what the document carries in
+// Paperless right now (empty when it has none), so a template can tell the model to
+// keep them unless the content contradicts them. They differ per document, so a
+// template must place them after {{.Content}}: everything in front of the content is
+// sent as the cached prompt prefix.
+func jsonPromptData(language, content string, availableTags, availableCorrespondents, correspondentBlackList,
+	tagBlackList, availableDocumentTypeNames []string, doc paperless_model.Document) map[string]interface{} {
+	return map[string]interface{}{
+		"Language":                 language,
 		"AvailableTags":            availableTags,
 		"AvailableCorrespondents":  availableCorrespondents,
 		"BlackList":                correspondentBlackList,
@@ -42,7 +40,37 @@ func (app *App) getSuggestedJson(ctx context.Context, content string, availableT
 		"DocumentTypeExplanation":  config.DocumentTypeExplanation,
 		"CorrespondentExplanation": config.CorrespondentExplanation,
 		"PromptPostamble":          config.PromptPostamble,
-	})
+		"CurrentCorrespondent":     doc.CorrespondentName,
+		"CurrentDocumentType":      doc.DocumentTypeName,
+	}
+}
+
+// nameByID returns the name that maps to id, or "" when id is 0 or unknown.
+func nameByID(names map[string]int, id int) string {
+	if id == 0 {
+		return ""
+	}
+	for name, nameID := range names {
+		if nameID == id {
+			return name
+		}
+	}
+	return ""
+}
+
+// getSuggestedJson generates a suggested json for a document using the LlmClient
+func (app *App) getSuggestedJson(ctx context.Context, content string, availableTags []string, availableCorrespondents []string, correspondentBlackList []string, tagBlackList []string, availableDocumentTypeNames []string, originalDocument paperless_model.Document) (*paperless_model.DocumentSuggestion, error) {
+	if strings.TrimSpace(content) == "" {
+		log.Warnf("Empty content for document %d", originalDocument.ID)
+		jsonStr := fmt.Sprintf(`{"title": "ERROR: %s"}`, originalDocument.Title)
+		return unmarshalSuggestion(jsonStr, originalDocument)
+	}
+
+	likelyLanguage := config.GetLikelyLanguage()
+
+	var promptBuffer bytes.Buffer
+	err := config.JsonPrompt.Execute(&promptBuffer, jsonPromptData(likelyLanguage, content, availableTags,
+		availableCorrespondents, correspondentBlackList, tagBlackList, availableDocumentTypeNames, originalDocument))
 	if err != nil {
 		return nil, fmt.Errorf("error executing json template: %v", err)
 	}
@@ -214,6 +242,9 @@ func (app *App) generateAutoDocumentSuggestion(ctx context.Context, doc paperles
 	for documentTypeName := range availableDocumentTypesMap {
 		availableDocumentTypeNames = append(availableDocumentTypeNames, documentTypeName)
 	}
+
+	doc.CorrespondentName = nameByID(availableCorrespondentsMap, doc.CorrespondentID)
+	doc.DocumentTypeName = nameByID(availableDocumentTypesMap, doc.DocumentTypeID)
 
 	// Prepare for generating suggestions
 	documentID := doc.ID

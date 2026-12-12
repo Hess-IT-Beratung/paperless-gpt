@@ -159,6 +159,8 @@ func (paperlessClient *PaperlessClient) GetDocumentsByTags(ctx context.Context, 
 			Tags:             tagNames,
 			OriginalFileName: result.OriginalFileName,
 			CustomFields:     customFields,
+			CorrespondentID:  paperless_model.RelationID(result.Correspondent),
+			DocumentTypeID:   paperless_model.RelationID(result.DocumentType),
 		})
 	}
 
@@ -231,6 +233,8 @@ func (paperlessClient *PaperlessClient) GetDocument(ctx context.Context, documen
 		Tags:             tagNames,
 		OriginalFileName: documentResponse.OriginalFileName,
 		CustomFields:     customFields,
+		CorrespondentID:  paperless_model.RelationID(documentResponse.Correspondent),
+		DocumentTypeID:   paperless_model.RelationID(documentResponse.DocumentType),
 	}, nil
 }
 
